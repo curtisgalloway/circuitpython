@@ -74,8 +74,8 @@ static inline void mm_halow_hal_pin_output(mm_halow_pin_t pin) {
 
 // The driver waits by spinning on its scheduler. Nothing else services the
 // transceiver on core 1, so a wait has to do it.
-void mm_halow_poll_func(void);
-#define MM_HALOW_EVENT_POLL_HOOK mm_halow_poll_func()
+void halow_radio_core1_poll(void);
+#define MM_HALOW_EVENT_POLL_HOOK halow_radio_core1_poll()
 
 // Core 1 must not print: stdio belongs to core 0.
 #define MM_HALOW_PRINTF(...) (0)

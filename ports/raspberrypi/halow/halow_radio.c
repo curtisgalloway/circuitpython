@@ -105,6 +105,7 @@ static volatile bool core1_ready;
 static bool radio_running;
 
 static volatile bool link_up;
+static volatile halow_join_state_t join_state;
 static volatile bool scan_active;
 static volatile size_t scan_count;
 
@@ -117,6 +118,27 @@ static background_callback_t net_callback;
 static void net_background(void *data) {
     (void)data;
     halow_radio_background();
+}
+
+// Core 1 counts up while it is alive, including while it waits for the radio. If
+// the count stops for this long, the core has crashed.
+#define CORE1_TIMEOUT_US (5 * 1000 * 1000)
+static volatile uint32_t core1_heartbeat;
+static bool core1_dead;
+
+// On core 0, once core 1 has crashed. Restarting the library takes a reset of the
+// whole chip.
+static void core1_stop(void) {
+    multicore_reset_core1();
+    core1_ready = false;
+    core1_dead = true;
+    link_up = false;
+    scan_active = false;
+}
+
+void halow_radio_core1_poll(void) {
+    core1_heartbeat++;
+    mm_halow_poll_func();
 }
 
 // Called from either core.
@@ -165,16 +187,96 @@ static request_t *volatile requests[MAX_REQUESTS];
 static volatile uint32_t requests_head;
 static volatile uint32_t requests_tail;
 
+static void sta_status_cb(enum mmwlan_sta_state state) {
+    switch (state) {
+        case MMWLAN_STA_CONNECTING:
+            mm_halow_state.link_status = MM_HALOW_LINK_JOIN;
+            break;
+        case MMWLAN_STA_CONNECTED:
+            mm_halow_state.link_status = MM_HALOW_LINK_NOIP;
+            break;
+        default:
+            mm_halow_state.link_status = MM_HALOW_LINK_DOWN;
+            break;
+    }
+}
+
+// The library retries forever and never says why a join isn't working, but how
+// far each attempt gets shows it. An access point only lets a station associate
+// after WPA3 has proved that both know the password.
+static void sta_event_cb(const struct mmwlan_sta_event_cb_args *args, void *arg) {
+    (void)arg;
+    static bool authenticating;
+    static uint8_t attempts;
+    switch (args->event) {
+        case MMWLAN_STA_EVT_SCAN_REQUEST:
+            authenticating = false;
+            break;
+        case MMWLAN_STA_EVT_SCAN_COMPLETE:
+            // Authentication follows at once if the scan found the network.
+            if (join_state == HALOW_JOIN_STARTED) {
+                attempts = 0;
+                join_state = HALOW_JOIN_NOT_FOUND;
+            }
+            break;
+        case MMWLAN_STA_EVT_AUTH_REQUEST:
+            // WPA3 sends two of these in a good exchange. Count the exchange.
+            if (!authenticating) {
+                authenticating = true;
+                attempts++;
+                // A lost frame can fail one attempt, so don't blame the password yet.
+                join_state = attempts > 2 ? HALOW_JOIN_REFUSED : HALOW_JOIN_AUTHENTICATING;
+            }
+            break;
+        case MMWLAN_STA_EVT_ASSOC_REQUEST:
+            attempts = 0;
+            join_state = HALOW_JOIN_ASSOCIATING;
+            break;
+        case MMWLAN_STA_EVT_CTRL_PORT_OPEN:
+            join_state = HALOW_JOIN_DONE;
+            break;
+        default:
+            break;
+    }
+}
+
+// Like mm_halow_wifi_join(), which doesn't ask for events.
+static int join_run(const request_t *request) {
+    struct mmwlan_sta_args args = MMWLAN_STA_ARGS_INIT;
+    memcpy(args.ssid, request->join.ssid, request->join.ssid_len);
+    args.ssid_len = request->join.ssid_len;
+    if (request->join.password_len > 0) {
+        args.security_type = MMWLAN_SAE;
+        memcpy(args.passphrase, request->join.password, request->join.password_len);
+        args.passphrase_len = request->join.password_len;
+    } else {
+        args.security_type = MMWLAN_OPEN;
+        args.pmf_mode = MMWLAN_PMF_DISABLED;
+    }
+    if (request->join.has_bssid) {
+        memcpy(args.bssid, request->join.bssid, sizeof(args.bssid));
+    }
+    // The default is to back off to minutes between attempts.
+    args.scan_interval_base_s = 2;
+    args.scan_interval_limit_s = 10;
+    args.sta_evt_cb = sta_event_cb;
+
+    join_state = HALOW_JOIN_STARTED;
+    mm_halow_state.link_status = MM_HALOW_LINK_JOIN;
+    if (mmwlan_sta_enable(&args, sta_status_cb) != MMWLAN_SUCCESS) {
+        mm_halow_state.link_status = MM_HALOW_LINK_FAIL;
+        return -EIO;
+    }
+    return 0;
+}
+
 static int request_run(request_t *request) {
     mm_halow_t *self = &mm_halow_state;
     switch (request->op) {
         case OP_START:
             return mm_halow_wifi_set_up(self, MM_HALOW_ITF_STA, true, request->country);
         case OP_JOIN:
-            return mm_halow_wifi_join(self, request->join.ssid_len, request->join.ssid,
-                request->join.password_len, request->join.password,
-                request->join.password_len > 0 ? MM_HALOW_SEC_SAE : MM_HALOW_SEC_OPEN,
-                request->join.has_bssid ? request->join.bssid : NULL);
+            return join_run(request);
         case OP_LEAVE:
             return mm_halow_wifi_leave(self, MM_HALOW_ITF_STA);
         case OP_GET_AP: {
@@ -225,6 +327,9 @@ static void scan_run(void) {
 // On core 0. The request is on the caller's stack, so this always waits for
 // core 1 to finish with it, even after a keyboard interrupt.
 static int request_wait(request_t *request) {
+    if (core1_dead) {
+        return -EIO;
+    }
     request->done = false;
     while ((requests_head + 1) % MAX_REQUESTS == requests_tail) {
         tight_loop_contents();
@@ -232,8 +337,18 @@ static int request_wait(request_t *request) {
     requests[requests_head] = request;
     __dmb();
     requests_head = (requests_head + 1) % MAX_REQUESTS;
+    uint32_t heartbeat = core1_heartbeat;
+    uint64_t heartbeat_us = time_us_64();
     while (!request->done) {
         RUN_BACKGROUND_TASKS;
+        if (core1_heartbeat != heartbeat) {
+            heartbeat = core1_heartbeat;
+            heartbeat_us = time_us_64();
+        } else if (time_us_64() - heartbeat_us > CORE1_TIMEOUT_US) {
+            // Stopping it also means that it can't touch this request later.
+            core1_stop();
+            return -EIO;
+        }
     }
     __dmb();
     return request->result;
@@ -307,8 +422,8 @@ void mm_halow_port_get_mac(uint8_t mac_addr[6]) {
 }
 
 void mm_halow_port_assert_fail(void) {
-    // Takes the radio down but leaves CircuitPython running. Any request in
-    // flight is never answered, so core 0 can still hang waiting for one.
+    // Takes the radio down but leaves CircuitPython running. The heartbeat stops,
+    // so core 0 finds out when it next asks for something.
     link_up = false;
     mm_halow_state.link_status = MM_HALOW_LINK_FAIL;
     wake_core0();
@@ -395,7 +510,7 @@ static void core1_main(void) {
     core1_ready = true;
 
     while (true) {
-        mm_halow_poll_func();
+        halow_radio_core1_poll();
 
         if (requests_tail != requests_head) {
             __dmb();
@@ -611,8 +726,11 @@ bool halow_radio_link_up(void) {
     return radio_running && link_up;
 }
 
-bool halow_radio_failed(void) {
-    return mm_halow_state.link_status == MM_HALOW_LINK_FAIL;
+halow_join_state_t halow_radio_join_state(void) {
+    if (core1_dead || mm_halow_state.link_status == MM_HALOW_LINK_FAIL) {
+        return HALOW_JOIN_FAILED;
+    }
+    return join_state;
 }
 
 int halow_radio_scan_start(void) {
@@ -677,14 +795,23 @@ int halow_radio_get_version(char *buf, size_t len) {
     return ret;
 }
 
+static bool flash_locked;
+
 void halow_radio_flash_lock(void) {
-    if (core1_ready) {
-        multicore_lockout_start_blocking();
+    if (!core1_ready) {
+        return;
+    }
+    // A working core answers at once. One that has crashed never does.
+    if (multicore_lockout_start_timeout_us(1000 * 1000)) {
+        flash_locked = true;
+    } else {
+        core1_stop();
     }
 }
 
 void halow_radio_flash_unlock(void) {
-    if (core1_ready) {
+    if (flash_locked) {
+        flash_locked = false;
         multicore_lockout_end_blocking();
     }
 }

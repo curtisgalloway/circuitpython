@@ -38,6 +38,16 @@ typedef struct {
     uint8_t security; // halow_security_t
 } halow_network_t;
 
+typedef enum {
+    HALOW_JOIN_STARTED,
+    HALOW_JOIN_NOT_FOUND, // The last scan didn't find it. Still trying.
+    HALOW_JOIN_AUTHENTICATING,
+    HALOW_JOIN_REFUSED, // Repeatedly failed to authenticate. Still trying.
+    HALOW_JOIN_ASSOCIATING,
+    HALOW_JOIN_DONE,
+    HALOW_JOIN_FAILED, // The radio stopped working.
+} halow_join_state_t;
+
 extern struct netif halow_netif;
 
 // Launches core 1 and boots the transceiver. Returns 0 or a negative errno. Does
@@ -50,7 +60,7 @@ int halow_radio_join(const uint8_t *ssid, size_t ssid_len, const uint8_t *passwo
 int halow_radio_leave(void);
 // True once associated, whether or not there is an IP address yet.
 bool halow_radio_link_up(void);
-bool halow_radio_failed(void);
+halow_join_state_t halow_radio_join_state(void);
 
 // Scanning runs on core 1 and takes several seconds.
 int halow_radio_scan_start(void);
