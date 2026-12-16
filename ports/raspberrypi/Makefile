@@ -48,16 +48,6 @@ SRC_SDK_CYW43 := \
 	src/rp2_common/pico_lwip/lwip_nosys.c \
 	src/rp2_common/pico_rand/rand.c \
 
-SRC_LWIP := \
-	shared/netutils/netutils.c \
-	shared/netutils/trace.c \
-	shared/netutils/dhcpserver.c \
-	$(wildcard lib/lwip/src/apps/mdns/*.c) \
-	$(wildcard lib/lwip/src/core/*.c) \
-	$(wildcard lib/lwip/src/core/ipv4/*.c) \
-	lib/lwip/src/netif/ethernet.c \
-	$(wildcard lwip_src/*.c) \
-
 SRC_CYW43 := \
 	$(wildcard bindings/cyw43/*.c) \
 	lib/cyw43-driver/src/cyw43_stats.c \
@@ -81,7 +71,91 @@ INC_CYW43 :=
 CFLAGS_CYW43 :=
 SRC_SDK_CYW43 :=
 SRC_CYW43 :=
+endif
+
+# lwIP, for whichever radio the board has.
+ifneq ($(filter 1,$(CIRCUITPY_CYW43) $(CIRCUITPY_HALOW)),)
+SRC_LWIP := \
+	shared/netutils/netutils.c \
+	shared/netutils/trace.c \
+	shared/netutils/dhcpserver.c \
+	$(wildcard lib/lwip/src/apps/mdns/*.c) \
+	$(wildcard lib/lwip/src/core/*.c) \
+	$(wildcard lib/lwip/src/core/ipv4/*.c) \
+	lib/lwip/src/netif/ethernet.c \
+	$(wildcard lwip_src/*.c) \
+
+else
 SRC_LWIP :=
+endif
+
+# Wi-Fi HaLow (802.11ah) with a Morse Micro radio. The driver runs on core 1, so
+# it can't be combined with anything else that does. See halow/halow_radio.h.
+ifeq ($(CIRCUITPY_HALOW),1)
+ifneq ($(CHIP_VARIANT),RP2350)
+$(error CIRCUITPY_HALOW needs an RP2350: Morse Micro has no library for the RP2040's cores)
+endif
+ifneq ($(filter 1,$(CIRCUITPY_CYW43) $(CIRCUITPY_USB_HOST)),)
+$(error CIRCUITPY_HALOW can't be used with CIRCUITPY_CYW43 or CIRCUITPY_USB_HOST)
+endif
+
+HALOW_DRIVER := lib/mm-halow-driver
+HALOW_SDK := $(HALOW_DRIVER)/lib/mm-iot-sdk/framework
+HALOW_FW_MBIN ?= $(TOP)/$(HALOW_SDK)/morsefirmware/mm6108.mbin
+HALOW_BCF_MBIN ?= $(TOP)/$(HALOW_SDK)/morsefirmware/mm6108/bcfs/bcf_mf16858.mbin
+# Prebuilt, because the library's source is GPL-3.0. It uses the hard-float ABI,
+# so everything else has to as well.
+HALOW_LIB := $(TOP)/$(HALOW_SDK)/morselib/lib/arm-cortex-m33f/libmorse.a
+RP2350_FLOAT_ABI := hard
+
+# First, so that halow/common-hal/wifi is found before common-hal/wifi.
+INC += -Ihalow
+INC_HALOW := \
+	-I$(TOP)/$(HALOW_DRIVER)/src \
+	-isystem $(TOP)/$(HALOW_SDK)/morselib/include \
+	-isystem $(TOP)/$(HALOW_SDK)/src/mmutils \
+	-isystem $(TOP)/$(HALOW_SDK)/src/mmregdb \
+	-isystem lib/lwip/src/include \
+	-isystem sdk/src/rp2_common/pico_lwip/include/ \
+	-isystem sdk/src/rp2_common/pico_rand/include/ \
+
+CFLAGS += -DMM_HALOW_BCF=1
+
+SRC_SDK_HALOW := src/rp2_common/pico_rand/rand.c
+
+SRC_HALOW_DRIVER := \
+	$(addprefix $(HALOW_DRIVER)/src/, \
+		mm_halow_ctrl.c \
+		mm_halow_hal.c \
+		mm_halow_osal.c \
+		mm_halow_pktmem.c \
+		mm_halow_sched.c) \
+	$(addprefix $(HALOW_SDK)/src/, \
+		mmregdb/mmregdb.c \
+		mmutils/mmbuf.c \
+		mmutils/mmcrc.c \
+		mmutils/mmutils_wlan.c) \
+
+SRC_HALOW := \
+	halow/halow_radio.c \
+	$(wildcard halow/common-hal/wifi/*.c) \
+	$(SRC_HALOW_DRIVER) \
+
+SRC_S_UPPER_HALOW := halow/blobs.S
+$(BUILD)/halow/blobs.o: CFLAGS += \
+	-DHALOW_FW_MBIN='"$(HALOW_FW_MBIN)"' -DHALOW_BCF_MBIN='"$(HALOW_BCF_MBIN)"'
+$(BUILD)/halow/blobs.o: $(HALOW_FW_MBIN) $(HALOW_BCF_MBIN)
+# Third-party code, so don't hold it to CircuitPython's warning settings.
+$(patsubst %.c,$(BUILD)/%.o,$(SRC_HALOW_DRIVER)): CFLAGS += -Wno-error -Wno-missing-prototypes -Wno-unused-value -Wno-unused-variable
+# libmorse.a refers back to libc, and libc to libgcc.
+HALOW_LDFLAGS := -Wl,--start-group $(HALOW_LIB) -lc -lgcc -Wl,--end-group
+else
+RP2350_FLOAT_ABI := softfp
+INC_HALOW :=
+SRC_SDK_HALOW :=
+SRC_HALOW :=
+SRC_S_UPPER_HALOW :=
+HALOW_LDFLAGS :=
 endif
 
 ifeq ($(CIRCUITPY_WIZNET), 1)
@@ -185,6 +259,7 @@ INC += \
 	-isystem sdk/src/rp2_common/pico_time_adapter/include/ \
 	-isystem sdk/src/rp2_common/pico_unique_id/include/ \
 	$(INC_CYW43) \
+	$(INC_HALOW) \
 	-Isdk_config \
 	-I../../lib/tinyusb/src \
 	-I../../supervisor/shared/usb \
@@ -476,7 +551,7 @@ ifeq ($(CHIP_VARIANT),RP2350)
 AFLAGS = -march=armv8-m.main+fp+dsp \
 	-mthumb \
 	-mcpu=cortex-m33 \
-	-mfloat-abi=softfp
+	-mfloat-abi=$(RP2350_FLOAT_ABI)
 CFLAGS += $(AFLAGS) \
 	-mabi=aapcs-linux
 
@@ -584,6 +659,7 @@ SRC_SDK := \
 	src/rp2_common/pico_unique_id/unique_id.c \
 	src/$(CHIP_VARIANT_LOWER)/pico_platform/platform.c \
 	$(SRC_SDK_CYW43) \
+	$(SRC_SDK_HALOW) \
 	$(SRC_SDK_CHIP_VARIANT) \
 
 SRC_SDK := $(addprefix sdk/, $(SRC_SDK))
@@ -611,6 +687,7 @@ SRC_C += \
 	lib/tinyusb/src/portable/raspberrypi/rp2040/rp2040_usb.c \
 	mphalport.c \
 	$(SRC_CYW43) \
+	$(SRC_HALOW) \
 	$(SRC_LWIP) \
 	$(SRC_WIZNET) \
 
@@ -789,7 +866,8 @@ SRC_S_UPPER = sdk/src/rp2_common/hardware_irq/irq_handler_chain.S \
               sdk/src/rp2_common/pico_double/double_aeabi_$(DOUBLE_EABI).S \
               sdk/src/rp2_common/pico_int64_ops/pico_int64_ops_aeabi.S \
               sdk/src/rp2_common/pico_crt0/crt0.S \
-              $(SRC_S_UPPER_CHIP_VARIANT)
+              $(SRC_S_UPPER_CHIP_VARIANT) \
+              $(SRC_S_UPPER_HALOW)
 
 ifeq ($(CIRCUITPY_PICODVI),1)
 SRC_S_UPPER += lib/PicoDVI/software/libdvi/tmds_encode_asm.S \
@@ -802,6 +880,11 @@ $(patsubst %.S,$(BUILD)/%.o,$(SRC_S_UPPER)): CFLAGS += -Wno-undef
 # translation unit the SDK include paths and defines. Only the C++-specific
 # options belong here.
 CXXFLAGS += -std=gnu++17 -fno-exceptions -fno-rtti
+
+ifeq ($(CIRCUITPY_HALOW),1)
+# halow/common-hal/wifi replaces the CYW43 implementation.
+SRC_COMMON_HAL_SHARED_MODULE_EXPANDED := $(filter-out common-hal/wifi/%,$(SRC_COMMON_HAL_SHARED_MODULE_EXPANDED))
+endif
 
 OBJ = $(PY_O) $(SUPERVISOR_O) $(addprefix $(BUILD)/, $(SRC_C:.c=.o))
 OBJ += $(addprefix $(BUILD)/, $(SRC_SDK:.c=.o))
@@ -891,7 +974,7 @@ $(BUILD)/firmware.elf: $(OBJ) $(BOARD_LD) link-$(CHIP_VARIANT_LOWER).ld
 	$(STEPECHO) "LINK $@"
 	$(Q)echo $(OBJ) > $(BUILD)/firmware.objs
 	$(Q)echo $(PICO_LDFLAGS) > $(BUILD)/firmware.ldflags
-	$(Q)$(CC) -o $@ $(CFLAGS) @$(BUILD)/firmware.ldflags $(LINKER_SCRIPTS) -Wl,--print-memory-usage -Wl,-Map=$@.map -Wl,-cref -Wl,--gc-sections @$(BUILD)/firmware.objs -Wl,-lc
+	$(Q)$(CC) -o $@ $(CFLAGS) @$(BUILD)/firmware.ldflags $(LINKER_SCRIPTS) -Wl,--print-memory-usage -Wl,-Map=$@.map -Wl,-cref -Wl,--gc-sections @$(BUILD)/firmware.objs $(HALOW_LDFLAGS) -Wl,-lc
 	$(Q)$(PYTHON) $(TOP)/tools/build_memory_info.py $@.map $(BUILD) --elf $@
 ifneq ($(CORE1_CHECK_ROOTS),)
 	$(STEPECHO) "CHECK core1 flash calls"

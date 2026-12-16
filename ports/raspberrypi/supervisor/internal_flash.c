@@ -31,6 +31,10 @@
 #include "hardware/flash.h"
 #include "pico/binary_info.h"
 
+#if CIRCUITPY_HALOW
+#include "halow/halow_radio.h"
+#endif
+
 #if !defined(TOTAL_FLASH_MINIMUM)
 #define TOTAL_FLASH_MINIMUM (2 * 1024 * 1024)
 #endif
@@ -46,6 +50,10 @@ static uint32_t _audio_channel_mask;
 #endif
 
 void supervisor_flash_pre_write(void) {
+    #if CIRCUITPY_HALOW
+    // Core 1 runs from flash.
+    halow_radio_flash_lock();
+    #endif
     // Disable interrupts. XIP accesses will fault during flash writes.
     common_hal_mcu_disable_interrupts();
     #if CIRCUITPY_AUDIOCORE
@@ -64,6 +72,9 @@ void supervisor_flash_post_write(void) {
     #endif
     // Re-enable interrupts.
     common_hal_mcu_enable_interrupts();
+    #if CIRCUITPY_HALOW
+    halow_radio_flash_unlock();
+    #endif
 }
 
 void supervisor_flash_init(void) {

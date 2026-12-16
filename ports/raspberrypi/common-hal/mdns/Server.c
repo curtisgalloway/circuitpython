@@ -24,8 +24,15 @@ static bool inited = false;
 // object at a time. (But ignores MDNS objects that are deinited.)
 static bool object_inited = false;
 
+#if CIRCUITPY_HALOW
+#include "halow/halow_radio.h"
+#define NETIF_STA (&halow_netif)
+// There is no access point mode, so there is only one interface.
+#define NETIF_AP NETIF_STA
+#else
 #define NETIF_STA (&cyw43_state.netif[CYW43_ITF_STA])
 #define NETIF_AP (&cyw43_state.netif[CYW43_ITF_AP])
+#endif
 
 void mdns_server_construct(mdns_server_obj_t *self, bool workflow) {
     if (object_inited) {

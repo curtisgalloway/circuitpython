@@ -5,6 +5,10 @@ CIRCUITPY_OPTIMIZE_PROPERTY_FLASH_SIZE ?= 1
 # CYW43 support does not provide settable MAC addresses for station or AP.
 CIRCUITPY_WIFI_RADIO_SETTABLE_MAC_ADDRESS = 0
 
+# Wi-Fi HaLow (802.11ah) as wifi.radio. Only boards with such a radio set this.
+CIRCUITPY_HALOW ?= 0
+CFLAGS += -DCIRCUITPY_HALOW=$(CIRCUITPY_HALOW)
+
 CIRCUITPY_RP2PIO ?= 1
 # SPI is async on this port; busio.SPI is built on it.
 CIRCUITPY_ASYNC_SPI ?= 1

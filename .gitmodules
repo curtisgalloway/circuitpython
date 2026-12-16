@@ -431,3 +431,6 @@
 	path = lib/lvgl
 	url = https://github.com/adafruit/lvgl.git
 	branch = circuitpython-v9.6
+[submodule "lib/mm-halow-driver"]
+	path = lib/mm-halow-driver
+	url = https://github.com/micropython/mm-halow-driver.git

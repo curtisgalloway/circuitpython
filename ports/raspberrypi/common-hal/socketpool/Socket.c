@@ -40,7 +40,9 @@
 #include "lwip/timeouts.h"
 #include "lwip/udp.h"
 
+#if CIRCUITPY_CYW43
 #include "pico/cyw43_arch.h"
+#endif
 
 mp_obj_t socketpool_ip_addr_to_str(const ip_addr_t *addr) {
     char ip_str[IPADDR_STRLEN_MAX]; // big enough for any supported address type

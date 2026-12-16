@@ -78,6 +78,14 @@
 #define MICROPY_PY_LWIP_EXIT    cyw43_arch_lwip_end();
 #endif
 
+#if CIRCUITPY_HALOW
+void halow_lwip_enter(void);
+void halow_lwip_exit(void);
+#define MICROPY_PY_LWIP_ENTER   halow_lwip_enter();
+#define MICROPY_PY_LWIP_REENTER MICROPY_PY_LWIP_ENTER
+#define MICROPY_PY_LWIP_EXIT    halow_lwip_exit();
+#endif
+
 // Protect the background queue with a lock because both cores may modify it.
 #include "pico/critical_section.h"
 extern critical_section_t background_queue_lock;
