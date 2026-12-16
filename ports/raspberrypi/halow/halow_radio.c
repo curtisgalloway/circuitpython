@@ -963,6 +963,12 @@ void halow_radio_flash_lock(void) {
     if (!core1_ready) {
         return;
     }
+    // Pausing the radio while it boots can make the boot fail, so let it finish. That
+    // takes less than a second.
+    uint64_t deadline = time_us_64() + 2 * 1000 * 1000;
+    while (core1_state == CORE1_BOOTING && !boot_request.done && time_us_64() < deadline) {
+        tight_loop_contents();
+    }
     // A working core answers at once. One that has crashed never does.
     if (multicore_lockout_start_timeout_us(1000 * 1000)) {
         flash_locked = true;
