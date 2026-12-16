@@ -41,12 +41,16 @@ the US. Elsewhere, set the country in `settings.toml`:
 
     CIRCUITPY_WIFI_COUNTRY = "AU"
 
+## If the radio crashes
+
+Core 0 restarts core 1 and the radio and joins the same network again, usually
+within about 15 seconds. The program keeps running. It sees a lost connection, and
+a `wifi` call that was under way raises an error.
+
 ## Limits
 
 - It joins networks but can't host one. Monitor mode isn't available either.
 - It can't be combined with a CYW43 radio or PIO USB host.
-- If the radio library crashes, `wifi` calls raise an error until the board is
-  reset.
 
 ## Licensing
 

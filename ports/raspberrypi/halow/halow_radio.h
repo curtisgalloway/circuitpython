@@ -10,6 +10,9 @@
 // keeps lwIP and everything Python sees. They share a queue of requests, which
 // core 0 waits on, and one ring of Ethernet frames each way. Everything here is
 // for core 0.
+//
+// If core 1 or the radio stops working, core 0 restarts both and joins the same
+// network again. Calls made meanwhile wait, and the call that was running fails.
 
 #pragma once
 
@@ -45,7 +48,6 @@ typedef enum {
     HALOW_JOIN_REFUSED, // Repeatedly failed to authenticate. Still trying.
     HALOW_JOIN_ASSOCIATING,
     HALOW_JOIN_DONE,
-    HALOW_JOIN_FAILED, // The radio stopped working.
 } halow_join_state_t;
 
 extern struct netif halow_netif;

@@ -18,6 +18,7 @@
 #include "supervisor/shared/tick.h"
 
 #include "hardware/dma.h"
+#include "hardware/gpio.h"
 #include "hardware/spi.h"
 #include "pico/multicore.h"
 #include "pico/rand.h"
@@ -120,21 +121,25 @@ static void net_background(void *data) {
     halow_radio_background();
 }
 
-// Core 1 counts up while it is alive, including while it waits for the radio. If
-// the count stops for this long, the core has crashed.
-#define CORE1_TIMEOUT_US (5 * 1000 * 1000)
-static volatile uint32_t core1_heartbeat;
-static bool core1_dead;
+// What to set up again after a restart. Core 1 reads it while it boots the radio,
+// so core 0 only changes it when a restart isn't under way.
+static struct {
+    char country[2];
+    int16_t tx_power; // Negative if never set.
+    bool power_save;
+    bool joined;
+    uint8_t ssid[HALOW_SSID_MAX];
+    uint8_t ssid_len;
+    uint8_t password[HALOW_PASSPHRASE_MAX];
+    uint8_t password_len;
+    uint8_t bssid[6];
+    bool has_bssid;
+} config = { .tx_power = -1 };
 
-// On core 0, once core 1 has crashed. Restarting the library takes a reset of the
-// whole chip.
-static void core1_stop(void) {
-    multicore_reset_core1();
-    core1_ready = false;
-    core1_dead = true;
-    link_up = false;
-    scan_active = false;
-}
+static uint8_t mac_address[6];
+
+// Core 1 counts up while it is alive, including while it waits for the radio.
+static volatile uint32_t core1_heartbeat;
 
 void halow_radio_core1_poll(void) {
     core1_heartbeat++;
@@ -163,15 +168,6 @@ typedef enum {
 typedef struct {
     op_t op;
     union {
-        char country[2];
-        struct {
-            uint8_t ssid[HALOW_SSID_MAX];
-            uint8_t ssid_len;
-            uint8_t password[HALOW_PASSPHRASE_MAX];
-            uint8_t password_len;
-            uint8_t bssid[6];
-            bool has_bssid;
-        } join;
         halow_network_t ap;
         uint32_t value;
         struct mmwlan_version version;
@@ -241,20 +237,20 @@ static void sta_event_cb(const struct mmwlan_sta_event_cb_args *args, void *arg)
 }
 
 // Like mm_halow_wifi_join(), which doesn't ask for events.
-static int join_run(const request_t *request) {
+static int join_run(void) {
     struct mmwlan_sta_args args = MMWLAN_STA_ARGS_INIT;
-    memcpy(args.ssid, request->join.ssid, request->join.ssid_len);
-    args.ssid_len = request->join.ssid_len;
-    if (request->join.password_len > 0) {
+    memcpy(args.ssid, config.ssid, config.ssid_len);
+    args.ssid_len = config.ssid_len;
+    if (config.password_len > 0) {
         args.security_type = MMWLAN_SAE;
-        memcpy(args.passphrase, request->join.password, request->join.password_len);
-        args.passphrase_len = request->join.password_len;
+        memcpy(args.passphrase, config.password, config.password_len);
+        args.passphrase_len = config.password_len;
     } else {
         args.security_type = MMWLAN_OPEN;
         args.pmf_mode = MMWLAN_PMF_DISABLED;
     }
-    if (request->join.has_bssid) {
-        memcpy(args.bssid, request->join.bssid, sizeof(args.bssid));
+    if (config.has_bssid) {
+        memcpy(args.bssid, config.bssid, sizeof(args.bssid));
     }
     // The default is to back off to minutes between attempts.
     args.scan_interval_base_s = 2;
@@ -264,19 +260,35 @@ static int join_run(const request_t *request) {
     join_state = HALOW_JOIN_STARTED;
     mm_halow_state.link_status = MM_HALOW_LINK_JOIN;
     if (mmwlan_sta_enable(&args, sta_status_cb) != MMWLAN_SUCCESS) {
-        mm_halow_state.link_status = MM_HALOW_LINK_FAIL;
+        mm_halow_state.link_status = MM_HALOW_LINK_DOWN;
         return -EIO;
     }
     return 0;
+}
+
+// Boots the radio, and after a restart puts everything back as it was.
+static int start_run(void) {
+    mm_halow_t *self = &mm_halow_state;
+    int ret = mm_halow_wifi_set_up(self, MM_HALOW_ITF_STA, true, config.country);
+    if (ret == 0 && config.tx_power >= 0) {
+        ret = mm_halow_wifi_set_radio(self, MM_HALOW_RADIO_TXPOWER, config.tx_power);
+    }
+    if (ret == 0 && config.power_save) {
+        ret = mm_halow_wifi_pm(self, MM_HALOW_PM_POWERSAVE);
+    }
+    if (ret == 0 && config.joined) {
+        ret = join_run();
+    }
+    return ret;
 }
 
 static int request_run(request_t *request) {
     mm_halow_t *self = &mm_halow_state;
     switch (request->op) {
         case OP_START:
-            return mm_halow_wifi_set_up(self, MM_HALOW_ITF_STA, true, request->country);
+            return start_run();
         case OP_JOIN:
-            return join_run(request);
+            return join_run();
         case OP_LEAVE:
             return mm_halow_wifi_leave(self, MM_HALOW_ITF_STA);
         case OP_GET_AP: {
@@ -324,29 +336,171 @@ static void scan_run(void) {
     scan_active = false;
 }
 
-// On core 0. The request is on the caller's stack, so this always waits for
-// core 1 to finish with it, even after a keyboard interrupt.
+// ---------------------------------------------------------------------------
+// The watchdog, on core 0. It restarts core 1 and the radio if the library crashes,
+// if it hangs, or if it reports that the radio has stopped working.
+
+// How long core 1's count can stand still.
+#define CORE1_TIMEOUT_US (5 * 1000 * 1000)
+// The wait after a failed restart doubles up to this, and starts again from nothing
+// once the radio has worked for this long.
+#define RESTART_DELAY_MAX_US (60 * 1000 * 1000)
+// How long a caller waits for a restart. One takes about a second.
+#define RESTART_WAIT_US (10 * 1000 * 1000)
+
+static int dma_tx = -1;
+static int dma_rx = -1;
+
+static void core1_main(void);
+
+// The library can't clean up after a crash, so its memory is put back to how it was
+// at boot. The linker script keeps it all together.
+extern uint32_t _ld_halow_data_start, _ld_halow_data_end, _ld_halow_data_flash_copy;
+extern uint32_t _ld_halow_bss_start, _ld_halow_bss_end;
+
+static enum {
+    CORE1_STOPPED,
+    CORE1_BOOTING, // Core 1 is running boot_request.
+    CORE1_RUNNING,
+} core1_state;
+
+static request_t boot_request;
+// Counts the times core 1 was stopped, so that a waiting request can tell.
+static uint32_t core1_stops;
+static uint64_t restart_at_us;
+static uint64_t running_since_us;
+static uint32_t restart_delay_us;
+
+static uint32_t heartbeat_seen;
+static uint64_t heartbeat_checked_us;
+static uint32_t heartbeat_still_us;
+
+static void core1_stop(void) {
+    // If it is alive, stop it where it isn't holding a lock. This fails if it isn't.
+    if (core1_ready) {
+        multicore_lockout_start_timeout_us(10 * 1000);
+    }
+    multicore_reset_core1();
+    dma_channel_abort(dma_tx);
+    dma_channel_abort(dma_rx);
+    // Hold the radio in reset, so that it doesn't transmit with nobody in charge.
+    gpio_put(CIRCUITPY_HALOW_PIN_RESET, 0);
+    core1_ready = false;
+    core1_state = CORE1_STOPPED;
+    core1_stops++;
+    link_up = false;
+    scan_active = false;
+}
+
+// Boots the radio in the background. Don't call this from inside lwIP, because it
+// empties the frame rings.
+static void core1_start(void) {
+    size_t data_size = (uint8_t *)&_ld_halow_data_end - (uint8_t *)&_ld_halow_data_start;
+    size_t bss_size = (uint8_t *)&_ld_halow_bss_end - (uint8_t *)&_ld_halow_bss_start;
+    memcpy(&_ld_halow_data_start, &_ld_halow_data_flash_copy, data_size);
+    memset(&_ld_halow_bss_start, 0, bss_size);
+    memset(shared, 0, sizeof(shared_t));
+    scan_count = 0;
+    join_state = HALOW_JOIN_STARTED;
+
+    boot_request.op = OP_START;
+    boot_request.done = false;
+    requests[0] = &boot_request;
+    requests_tail = 0;
+    requests_head = 1;
+    heartbeat_checked_us = time_us_64();
+    heartbeat_still_us = 0;
+    __dmb();
+
+    multicore_reset_core1();
+    multicore_launch_core1_with_stack(core1_main, shared->stack, sizeof(shared->stack));
+    while (!core1_ready) {
+        tight_loop_contents();
+    }
+    core1_state = CORE1_BOOTING;
+}
+
+static bool core1_failed(void) {
+    uint64_t now = time_us_64();
+    uint32_t heartbeat = core1_heartbeat;
+    if (heartbeat != heartbeat_seen) {
+        heartbeat_seen = heartbeat;
+        heartbeat_still_us = 0;
+    } else {
+        // Core 0 may not have looked for a while, perhaps because it had parked core
+        // 1 to write to flash. Only count time when it was looking.
+        heartbeat_still_us += MIN(now - heartbeat_checked_us, 100 * 1000);
+    }
+    heartbeat_checked_us = now;
+    return heartbeat_still_us > CORE1_TIMEOUT_US || mm_halow_state.link_status == MM_HALOW_LINK_FAIL;
+}
+
+static void watchdog_poll(void) {
+    uint64_t now = time_us_64();
+    if (core1_state != CORE1_STOPPED) {
+        bool failed = core1_failed();
+        if (core1_state == CORE1_BOOTING && boot_request.done) {
+            __dmb();
+            if (boot_request.result == 0) {
+                core1_state = CORE1_RUNNING;
+                running_since_us = now;
+            } else {
+                failed = true;
+            }
+        }
+        if (failed) {
+            if (core1_state == CORE1_RUNNING && now - running_since_us > RESTART_DELAY_MAX_US) {
+                restart_delay_us = 0;
+            }
+            core1_stop();
+        }
+    } else if (radio_running) {
+        if (restart_at_us == 0) {
+            restart_at_us = now + restart_delay_us;
+            restart_delay_us = MIN(MAX(restart_delay_us * 2, 1000 * 1000), RESTART_DELAY_MAX_US);
+        }
+        if (now >= restart_at_us) {
+            restart_at_us = 0;
+            core1_start();
+        }
+    }
+}
+
+// Returns false if the radio isn't running and can't be restarted soon.
+static bool wait_until_running(void) {
+    uint64_t deadline = time_us_64() + RESTART_WAIT_US;
+    while (core1_state != CORE1_RUNNING) {
+        if (!radio_running || time_us_64() > deadline) {
+            return false;
+        }
+        RUN_BACKGROUND_TASKS;
+        // In case this is already in a background task.
+        watchdog_poll();
+    }
+    return true;
+}
+
+// The request is on the caller's stack, so this always waits until core 1 has
+// finished with it or has been stopped, even after a keyboard interrupt.
 static int request_wait(request_t *request) {
-    if (core1_dead) {
+    if (!wait_until_running()) {
         return -EIO;
     }
+    uint32_t stops = core1_stops;
     request->done = false;
     while ((requests_head + 1) % MAX_REQUESTS == requests_tail) {
-        tight_loop_contents();
+        watchdog_poll();
+        if (core1_stops != stops) {
+            return -EIO;
+        }
     }
     requests[requests_head] = request;
     __dmb();
     requests_head = (requests_head + 1) % MAX_REQUESTS;
-    uint32_t heartbeat = core1_heartbeat;
-    uint64_t heartbeat_us = time_us_64();
     while (!request->done) {
         RUN_BACKGROUND_TASKS;
-        if (core1_heartbeat != heartbeat) {
-            heartbeat = core1_heartbeat;
-            heartbeat_us = time_us_64();
-        } else if (time_us_64() - heartbeat_us > CORE1_TIMEOUT_US) {
-            // Stopping it also means that it can't touch this request later.
-            core1_stop();
+        watchdog_poll();
+        if (core1_stops != stops) {
             return -EIO;
         }
     }
@@ -356,9 +510,6 @@ static int request_wait(request_t *request) {
 
 // ---------------------------------------------------------------------------
 // What the driver needs from its host. All of this runs on core 1.
-
-static int dma_tx = -1;
-static int dma_rx = -1;
 
 void mm_halow_port_spi_init(void) {
     spi_init(CIRCUITPY_HALOW_SPI, MM_HALOW_SPI_BAUDRATE);
@@ -422,8 +573,8 @@ void mm_halow_port_get_mac(uint8_t mac_addr[6]) {
 }
 
 void mm_halow_port_assert_fail(void) {
-    // Takes the radio down but leaves CircuitPython running. The heartbeat stops,
-    // so core 0 finds out when it next asks for something.
+    // Takes the radio down but leaves CircuitPython running. The watchdog sees the
+    // link status and restarts it.
     link_up = false;
     mm_halow_state.link_status = MM_HALOW_LINK_FAIL;
     wake_core0();
@@ -605,6 +756,7 @@ void halow_radio_background(void) {
     if (!radio_running || lwip_depth > 0) {
         return;
     }
+    watchdog_poll();
     halow_lwip_enter();
 
     bool up = link_up;
@@ -656,7 +808,6 @@ int halow_radio_start(const char *country) {
         if (shared == NULL) {
             return -ENOMEM;
         }
-        memset(shared, 0, sizeof(shared_t));
 
         static const uint8_t pins[] = {
             CIRCUITPY_HALOW_PIN_SCK, CIRCUITPY_HALOW_PIN_MOSI, CIRCUITPY_HALOW_PIN_MISO,
@@ -668,20 +819,18 @@ int halow_radio_start(const char *country) {
             claim_pin(mcu_get_pin_by_number(pins[i]));
             gpio_init(pins[i]);
         }
-
-        multicore_reset_core1();
-        multicore_launch_core1_with_stack(core1_main, shared->stack, sizeof(shared->stack));
-        while (!core1_ready) {
-            tight_loop_contents();
-        }
     }
 
-    request_t request = { .op = OP_START };
-    memcpy(request.country, country, sizeof(request.country));
-    int ret = request_wait(&request);
-    if (ret != 0) {
-        return ret;
+    memcpy(config.country, country, sizeof(config.country));
+    core1_start();
+    while (core1_state == CORE1_BOOTING) {
+        RUN_BACKGROUND_TASKS;
+        watchdog_poll();
     }
+    if (core1_state != CORE1_RUNNING) {
+        return boot_request.done ? boot_request.result : -EIO;
+    }
+    memcpy(mac_address, mm_halow_state.mac, sizeof(mac_address));
 
     lwip_init();
     ip4_addr_t any;
@@ -705,19 +854,25 @@ int halow_radio_join(const uint8_t *ssid, size_t ssid_len, const uint8_t *passwo
     if (ssid_len == 0 || ssid_len > HALOW_SSID_MAX || password_len > HALOW_PASSPHRASE_MAX) {
         return -EINVAL;
     }
-    request_t request = { .op = OP_JOIN };
-    memcpy(request.join.ssid, ssid, ssid_len);
-    request.join.ssid_len = ssid_len;
-    memcpy(request.join.password, password, password_len);
-    request.join.password_len = password_len;
-    if (bssid != NULL) {
-        memcpy(request.join.bssid, bssid, sizeof(request.join.bssid));
-        request.join.has_bssid = true;
+    if (!wait_until_running()) {
+        return -EIO;
     }
+    memcpy(config.ssid, ssid, ssid_len);
+    config.ssid_len = ssid_len;
+    memcpy(config.password, password, password_len);
+    config.password_len = password_len;
+    config.has_bssid = bssid != NULL;
+    if (bssid != NULL) {
+        memcpy(config.bssid, bssid, sizeof(config.bssid));
+    }
+    config.joined = true;
+    request_t request = { .op = OP_JOIN };
     return request_wait(&request);
 }
 
 int halow_radio_leave(void) {
+    wait_until_running();
+    config.joined = false;
     request_t request = { .op = OP_LEAVE };
     return request_wait(&request);
 }
@@ -727,9 +882,6 @@ bool halow_radio_link_up(void) {
 }
 
 halow_join_state_t halow_radio_join_state(void) {
-    if (core1_dead || mm_halow_state.link_status == MM_HALOW_LINK_FAIL) {
-        return HALOW_JOIN_FAILED;
-    }
     return join_state;
 }
 
@@ -739,6 +891,9 @@ int halow_radio_scan_start(void) {
     }
     if (scan_active) {
         return -EBUSY;
+    }
+    if (!wait_until_running()) {
+        return -EIO;
     }
     scan_count = 0;
     scan_active = true;
@@ -759,8 +914,7 @@ const halow_network_t *halow_radio_scan_result(size_t index) {
 }
 
 void halow_radio_get_mac(uint8_t mac[6]) {
-    // Set while booting and not changed after that.
-    memcpy(mac, mm_halow_state.mac, 6);
+    memcpy(mac, mac_address, sizeof(mac_address));
 }
 
 int halow_radio_get_ap(halow_network_t *ap) {
@@ -777,13 +931,21 @@ int halow_radio_get_ap(halow_network_t *ap) {
 int halow_radio_set_tx_power(unsigned dbm) {
     request_t request = { .op = OP_TX_POWER };
     request.value = dbm;
-    return request_wait(&request);
+    int ret = request_wait(&request);
+    if (ret == 0) {
+        config.tx_power = dbm;
+    }
+    return ret;
 }
 
 int halow_radio_set_power_save(bool enabled) {
     request_t request = { .op = OP_POWER_SAVE };
     request.value = enabled;
-    return request_wait(&request);
+    int ret = request_wait(&request);
+    if (ret == 0) {
+        config.power_save = enabled;
+    }
+    return ret;
 }
 
 int halow_radio_get_version(char *buf, size_t len) {

@@ -268,9 +268,6 @@ wifi_radio_error_t common_hal_wifi_radio_connect(wifi_radio_obj_t *self, uint8_t
         }
         // The radio would keep trying, so stop it when there is no point.
         halow_join_state_t state = halow_radio_join_state();
-        if (state == HALOW_JOIN_FAILED) {
-            return WIFI_RADIO_ERROR_CONNECTION_FAIL;
-        }
         if (state == HALOW_JOIN_REFUSED) {
             common_hal_wifi_radio_stop_station(self);
             return WIFI_RADIO_ERROR_AUTH_FAIL;

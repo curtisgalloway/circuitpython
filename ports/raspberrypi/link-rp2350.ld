@@ -144,6 +144,15 @@ SECTIONS
         *(.rodata*)
         . = ALIGN(4);
 
+        /* The HaLow library's data is kept together, here and in .bss, so that
+         * halow_radio.c can put it back to how it was at boot. */
+        . = ALIGN(4);
+        _ld_halow_data_start = .;
+        *libmorse.a:*(.data*)
+        *mm-halow-driver/*.o(.data*)
+        . = ALIGN(4);
+        _ld_halow_data_end = .;
+
         *(.data*)
 
         . = ALIGN(4);
@@ -189,6 +198,8 @@ SECTIONS
 
         . = ALIGN(4);
     } > RAM AT> FLASH_FIRMWARE
+    _ld_halow_data_flash_copy = LOADADDR(.data) + (_ld_halow_data_start - ADDR(.data));
+
     _ld_itcm_destination = ADDR(.itcm);
     _ld_itcm_flash_copy = LOADADDR(.itcm);
     _ld_itcm_size = SIZEOF(.itcm);
@@ -234,6 +245,11 @@ SECTIONS
     .bss  : {
         . = ALIGN(4);
         __bss_start__ = .;
+        _ld_halow_bss_start = .;
+        *libmorse.a:*(.bss* COMMON)
+        *mm-halow-driver/*.o(.bss* COMMON)
+        . = ALIGN(4);
+        _ld_halow_bss_end = .;
         *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.bss*)))
         *(COMMON)
         . = ALIGN(4);
